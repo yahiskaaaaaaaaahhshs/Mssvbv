@@ -45,6 +45,7 @@ def _fmt_uptime() -> str:
     parts.append(f"{s}s")
     return " ".join(parts)
 
+# Flexible regex: 13-19 CC | 1-2 MM | 2-4 YY | 3-4 CVV (handles spaces, /, \, |)
 _CARD_RE = re.compile(
     r"(\d{13,19})\s*[|/\\]\s*(\d{1,2})\s*[|/\\]\s*(\d{2,4})\s*[|/\\]\s*(\d{3,4})"
 )
@@ -60,9 +61,13 @@ def extract_card(text: str) -> str | None:
 
 def extract_cards(text: str) -> list[str]:
     out = []
+    seen = set()
     for m in _CARD_RE.finditer(text or ""):
         cc, mm, yy, cvv = m.group(1), m.group(2).zfill(2), m.group(3), m.group(4)
-        out.append(f"{cc}|{mm}|{yy}|{cvv}")
+        c = f"{cc}|{mm}|{yy}|{cvv}"
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
     return out
 
 def _luhn_valid(card_str: str) -> bool:
@@ -160,9 +165,9 @@ def _build_ui(card_str: str, r: dict) -> str:
         f"◉ {_b('Time')} ⌇ ({elapsed:.2f}) {_b('Seconds')}"
     )
 
-# ---------------- Proxy helpers (user + admin global) ----------------
+# ---------------- Proxy helpers (User + Admin Global) ----------------
 def get_effective_proxies(uid: int) -> list[dict]:
-    """User ki proxy priority; agar nahi hai to admin ki proxy."""
+    """User ki proxy priority; agar nahi hai to Admin ki global proxy."""
     user_p = px.get_proxies(uid)
     if user_p:
         return user_p
@@ -413,30 +418,51 @@ async def cmd_st(msg: Message):
     finally:
         storage.PROCESSING.discard(uid)
 
-async def _collect_cards(msg: Message) -> list[str]:
+# ---------------- Robust Card Collector ----------------
+async def _collect_cards(msg: Message, file_reply: Message | None = None) -> list[str]:
     cards = []
-    if msg.reply_to_message:
+    # 1. Explicitly passed file reply (from document handler)
+    if file_reply and file_reply.document:
+        doc = file_reply.document
+        if (doc.file_name or "").lower().endswith(".txt"):
+            try:
+                file = await msg.bot.get_file(doc.file_id)
+                buf = await msg.bot.download_file(file.file_path)
+                cards = extract_cards(buf.decode("utf-8", errors="ignore"))
+            except Exception:
+                pass
+    # 2. msg.reply_to_message text or doc
+    if not cards and msg.reply_to_message:
         rt = msg.reply_to_message
         if rt.text:
             cards = extract_cards(rt.text)
         elif rt.document:
             doc = rt.document
             if (doc.file_name or "").lower().endswith(".txt"):
-                file = await msg.bot.get_file(doc.file_id)
-                buf = await msg.bot.download_file(file.file_path)
-                cards = extract_cards(buf.decode("utf-8", errors="ignore"))
+                try:
+                    file = await msg.bot.get_file(doc.file_id)
+                    buf = await msg.bot.download_file(file.file_path)
+                    cards = extract_cards(buf.decode("utf-8", errors="ignore"))
+                except Exception:
+                    pass
+    # 3. Command message itself has document (caption /mvbv)
     if not cards and msg.document:
         doc = msg.document
         if (doc.file_name or "").lower().endswith(".txt"):
-            file = await msg.bot.get_file(doc.file_id)
-            buf = await msg.bot.download_file(file.file_path)
-            cards = extract_cards(buf.decode("utf-8", errors="ignore"))
+            try:
+                file = await msg.bot.get_file(doc.file_id)
+                buf = await msg.bot.download_file(file.file_path)
+                cards = extract_cards(buf.decode("utf-8", errors="ignore"))
+            except Exception:
+                pass
+    # 4. Text inside command message
     if not cards:
         cards = extract_cards(msg.text or "")
     return cards
 
+# ---------------- /mvbv (Braintree mass) ----------------
 @dp.message(F.text, F.text.regexp(r"^[/.]mvbv(\s|$)"))
-async def cmd_mvbv(msg: Message):
+async def cmd_mvbv(msg: Message, file_reply: Message | None = None):
     if not await _guard(msg):
         return
     uid = msg.from_user.id
@@ -444,7 +470,7 @@ async def cmd_mvbv(msg: Message):
     if uid in storage.PROCESSING:
         await msg.reply("⚠️ You already have an operation running. Use /cancel to stop it.")
         return
-    cards = await _collect_cards(msg)
+    cards = await _collect_cards(msg, file_reply)
     if not cards:
         await msg.reply("❌ No cards found.\nReply to a <code>.txt</code> file or send text with cards.", parse_mode=ParseMode.HTML)
         return
@@ -539,8 +565,9 @@ async def cmd_mvbv(msg: Message):
         storage.PROCESSING.discard(uid)
         storage.clear_cancel(uid)
 
+# ---------------- /mst (Stripe mass — 1 thread + 1s delay) ----------------
 @dp.message(F.text, F.text.regexp(r"^[/.]mst(\s|$)"))
-async def cmd_mst(msg: Message):
+async def cmd_mst(msg: Message, file_reply: Message | None = None):
     if not await _guard(msg):
         return
     uid = msg.from_user.id
@@ -548,7 +575,7 @@ async def cmd_mst(msg: Message):
     if uid in storage.PROCESSING:
         await msg.reply("⚠️ You already have an operation running. Use /cancel to stop it.")
         return
-    cards = await _collect_cards(msg)
+    cards = await _collect_cards(msg, file_reply)
     if not cards:
         await msg.reply("❌ No cards found.\nReply to a <code>.txt</code> file or send text with cards.", parse_mode=ParseMode.HTML)
         return
@@ -564,7 +591,7 @@ async def cmd_mst(msg: Message):
     t_start = time.time()
     try:
         proc = await msg.reply(f"Processing Stripe mass — {len(cards)} cards...")
-        max_workers = 1  # Stripe: always 1 thread
+        max_workers = 1
         sem = asyncio.Semaphore(max_workers)
         done_count = 0
 
@@ -956,13 +983,24 @@ async def on_document(msg: Message):
     if not await _guard(msg):
         return
     name = (msg.document.file_name or "").lower()
-    if name.endswith(".txt"):
-        await msg.reply(
-            "📎 Reply this file with <code>/mvbv</code> (Braintree) or <code>/mst</code> (Stripe) to mass check, or <code>/proxyfile</code> to import proxies.",
-            parse_mode=ParseMode.HTML,
-        )
-    else:
+    caption = (msg.caption or "").strip()
+    if not name.endswith(".txt"):
         await msg.reply("❌ Unsupported file. Send cards as text or reply a .txt with /mvbv or /mst.")
+        return
+    # Auto-run if caption starts with /mvbv or /mst
+    if caption.startswith("/mvbv") or caption.startswith(".mvbv"):
+        await cmd_mvbv(msg, file_reply=msg)
+        return
+    if caption.startswith("/mst") or caption.startswith(".mst"):
+        await cmd_mst(msg, file_reply=msg)
+        return
+    if caption.startswith("/proxyfile") or caption.startswith(".proxyfile"):
+        await cmd_proxyfile(msg)
+        return
+    await msg.reply(
+        "📎 Reply this file with <code>/mvbv</code> (Braintree) or <code>/mst</code> (Stripe) to mass check, or <code>/proxyfile</code> to import proxies.",
+        parse_mode=ParseMode.HTML,
+    )
 
 async def main():
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
