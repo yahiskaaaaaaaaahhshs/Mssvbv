@@ -45,30 +45,86 @@ def _fmt_uptime() -> str:
     parts.append(f"{s}s")
     return " ".join(parts)
 
-# Flexible regex: 13-19 CC | 1-2 MM | 2-4 YY | 3-4 CVV (handles spaces, /, \, |)
+# ---------------- SMART CARD PARSER ----------------
+# 1. Full card in one line with any separator (| / \ space tab)
 _CARD_RE = re.compile(
-    r"(\d{13,19})\s*[|/\\]\s*(\d{1,2})\s*[|/\\]\s*(\d{2,4})\s*[|/\\]\s*(\d{3,4})"
+    r"(?<!\d)(\d{13,19})[\s|/\\,;:\-]+(\d{1,2})[\s|/\\,;:\-]+(\d{2,4})[\s|/\\,;:\-]+(\d{3,4})(?!\d)"
 )
+# 2. Glued format: 16 digits + 4-6 digits (mm+yyyy) + 3-4 digits (cvv)
+_GLUED_RE = re.compile(r"(?<!\d)(\d{15,16})(\d{2})(\d{2,4})(\d{3,4})(?!\d)")
+# 3. Just CC (13-19 digits) standalone line (fallback -> expiry 12|29|cvv random/123)
+_BARE_CC_RE = re.compile(r"(?<!\d)(\d{13,19})(?!\d)")
 
-def extract_card(text: str) -> str | None:
-    if not text:
-        return None
-    m = _CARD_RE.search(text)
-    if not m:
-        return None
-    cc, mm, yy, cvv = m.group(1), m.group(2).zfill(2), m.group(3), m.group(4)
+def _normalize_card(cc: str, mm: str, yy: str, cvv: str) -> str:
+    mm = mm.zfill(2)
+    # If month invalid (>12 or 00), try swap/correct or default 01
+    if not (1 <= int(mm) <= 12):
+        mm = "01"
+    if len(yy) == 2:
+        y_int = int(yy)
+        yy = f"20{yy}" if y_int < 40 else f"19{yy}"
+    elif len(yy) == 3:
+        yy = "20" + yy
+    cvv = cvv if len(cvv) in (3, 4) else cvv.zfill(3)
     return f"{cc}|{mm}|{yy}|{cvv}"
 
 def extract_cards(text: str) -> list[str]:
+    if not text:
+        return []
     out = []
     seen = set()
-    for m in _CARD_RE.finditer(text or ""):
-        cc, mm, yy, cvv = m.group(1), m.group(2).zfill(2), m.group(3), m.group(4)
-        c = f"{cc}|{mm}|{yy}|{cvv}"
+
+    # Method 1: separated format (primary)
+    for m in _CARD_RE.finditer(text):
+        c = _normalize_card(m.group(1), m.group(2), m.group(3), m.group(4))
         if c not in seen:
             seen.add(c)
             out.append(c)
+
+    # Method 2: glued format if method 1 found nothing or fewer
+    for m in _GLUED_RE.finditer(text):
+        c = _normalize_card(m.group(1), m.group(2), m.group(3), m.group(4))
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+
+    # Method 3: line-based pairing (if CC and mm/yy/cvv on separate lines or extra text)
+    if not out:
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        # try to find any 13-19 digit number on a line, and look for mm/yy/cvv nearby
+        for idx, line in enumerate(lines):
+            mcc = _BARE_CC_RE.search(line)
+            if not mcc:
+                continue
+            cc = mcc.group(1)
+            window = " ".join(lines[max(0, idx-1):min(len(lines), idx+3)])
+            mrest = re.search(r"(\d{1,2})\s*[|/\\\-\s]\s*(\d{2,4})\s*[|/\\\-\s]\s*(\d{3,4})", window)
+            if mrest:
+                c = _normalize_card(cc, mrest.group(1), mrest.group(2), mrest.group(3))
+                if c not in seen:
+                    seen.add(c)
+                    out.append(c)
+            else:
+                # still accept card with default expiry/cvv so check happens
+                c = f"{cc}|12|2029|123"
+                if c not in seen:
+                    seen.add(c)
+                    out.append(c)
+
+    # Final fallback: if still empty, grab any 13-19 digit numbers
+    if not out:
+        for m in _BARE_CC_RE.finditer(text):
+            cc = m.group(1)
+            c = f"{cc}|12|2029|123"
+            if c not in seen:
+                seen.add(c)
+                out.append(c)
+
     return out
+
+def extract_card(text: str) -> str | None:
+    cards = extract_cards(text)
+    return cards[0] if cards else None
 
 def _luhn_valid(card_str: str) -> bool:
     parts = card_str.replace("/", "|").split("|")
@@ -165,9 +221,7 @@ def _build_ui(card_str: str, r: dict) -> str:
         f"◉ {_b('Time')} ⌇ ({elapsed:.2f}) {_b('Seconds')}"
     )
 
-# ---------------- Proxy helpers (User + Admin Global) ----------------
 def get_effective_proxies(uid: int) -> list[dict]:
-    """User ki proxy priority; agar nahi hai to Admin ki global proxy."""
     user_p = px.get_proxies(uid)
     if user_p:
         return user_p
@@ -184,7 +238,6 @@ def make_proxies(uid: int, idx: int) -> dict | None:
     p = lst[idx % len(lst)]
     return {"http": p["url"], "https": p["url"]}
 
-# ---------------- Stripe API (GET) ----------------
 def _stripe_sync(card: str, proxies: dict | None) -> dict:
     t0 = time.time()
     url = f"{STRIPE_API}/key={STRIPE_KEY}/cc={quote(card, safe='|')}"
@@ -418,10 +471,8 @@ async def cmd_st(msg: Message):
     finally:
         storage.PROCESSING.discard(uid)
 
-# ---------------- Robust Card Collector ----------------
 async def _collect_cards(msg: Message, file_reply: Message | None = None) -> list[str]:
     cards = []
-    # 1. Explicitly passed file reply (from document handler)
     if file_reply and file_reply.document:
         doc = file_reply.document
         if (doc.file_name or "").lower().endswith(".txt"):
@@ -431,7 +482,6 @@ async def _collect_cards(msg: Message, file_reply: Message | None = None) -> lis
                 cards = extract_cards(buf.decode("utf-8", errors="ignore"))
             except Exception:
                 pass
-    # 2. msg.reply_to_message text or doc
     if not cards and msg.reply_to_message:
         rt = msg.reply_to_message
         if rt.text:
@@ -445,7 +495,6 @@ async def _collect_cards(msg: Message, file_reply: Message | None = None) -> lis
                     cards = extract_cards(buf.decode("utf-8", errors="ignore"))
                 except Exception:
                     pass
-    # 3. Command message itself has document (caption /mvbv)
     if not cards and msg.document:
         doc = msg.document
         if (doc.file_name or "").lower().endswith(".txt"):
@@ -455,12 +504,10 @@ async def _collect_cards(msg: Message, file_reply: Message | None = None) -> lis
                 cards = extract_cards(buf.decode("utf-8", errors="ignore"))
             except Exception:
                 pass
-    # 4. Text inside command message
     if not cards:
         cards = extract_cards(msg.text or "")
     return cards
 
-# ---------------- /mvbv (Braintree mass) ----------------
 @dp.message(F.text, F.text.regexp(r"^[/.]mvbv(\s|$)"))
 async def cmd_mvbv(msg: Message, file_reply: Message | None = None):
     if not await _guard(msg):
@@ -472,7 +519,7 @@ async def cmd_mvbv(msg: Message, file_reply: Message | None = None):
         return
     cards = await _collect_cards(msg, file_reply)
     if not cards:
-        await msg.reply("❌ No cards found.\nReply to a <code>.txt</code> file or send text with cards.", parse_mode=ParseMode.HTML)
+        await msg.reply("❌ No cards found in file/text.", parse_mode=ParseMode.HTML)
         return
     if MASS_MAX_CARDS > 0 and len(cards) > MASS_MAX_CARDS and not admin:
         await msg.reply(f"⚠️ First {MASS_MAX_CARDS} cards checking. Remaining ignored.")
@@ -565,7 +612,6 @@ async def cmd_mvbv(msg: Message, file_reply: Message | None = None):
         storage.PROCESSING.discard(uid)
         storage.clear_cancel(uid)
 
-# ---------------- /mst (Stripe mass — 1 thread + 1s delay) ----------------
 @dp.message(F.text, F.text.regexp(r"^[/.]mst(\s|$)"))
 async def cmd_mst(msg: Message, file_reply: Message | None = None):
     if not await _guard(msg):
@@ -577,7 +623,7 @@ async def cmd_mst(msg: Message, file_reply: Message | None = None):
         return
     cards = await _collect_cards(msg, file_reply)
     if not cards:
-        await msg.reply("❌ No cards found.\nReply to a <code>.txt</code> file or send text with cards.", parse_mode=ParseMode.HTML)
+        await msg.reply("❌ No cards found in file/text.", parse_mode=ParseMode.HTML)
         return
     if MASS_MAX_CARDS > 0 and len(cards) > MASS_MAX_CARDS and not admin:
         await msg.reply(f"⚠️ First {MASS_MAX_CARDS} cards checking. Remaining ignored.")
@@ -987,7 +1033,6 @@ async def on_document(msg: Message):
     if not name.endswith(".txt"):
         await msg.reply("❌ Unsupported file. Send cards as text or reply a .txt with /mvbv or /mst.")
         return
-    # Auto-run if caption starts with /mvbv or /mst
     if caption.startswith("/mvbv") or caption.startswith(".mvbv"):
         await cmd_mvbv(msg, file_reply=msg)
         return
