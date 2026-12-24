@@ -1,0 +1,701 @@
+import asyncio
+import re
+import time
+
+import requests
+from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.types import Message, BufferedInputFile
+from aiogram.client.default import DefaultBotProperties
+
+import gate
+import proxy as px
+import gen as genmod
+import storage
+from config import (
+    BOT_TOKEN, ADMIN_ID, SINGLE_HOURLY_LIMIT, MASS_HOURLY_LIMIT,
+    MASS_MAX_CARDS, AUTH_RETRY, BRAND_NAME, DEV_NAME, HELP_BOT,
+)
+
+dp = Dispatcher()
+
+_BOLD_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "𝑨𝑩𝑪𝑫𝑬𝑭𝑮𝑯𝑰𝑱𝑲𝑳𝑴𝑵𝑶𝑷𝑸𝑹𝑺𝑻𝑼𝑽𝑾𝑿𝒀𝒁𝒂𝒃𝒄𝒅𝒆𝒇𝒈𝒉𝒊𝒋𝒌𝒍𝒎𝒏𝒐𝒑𝒒𝒓𝒔𝒕𝒖𝒗𝒘𝒙𝒚𝒛𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗",
+)
+
+def _b(s: str) -> str:
+    return str(s).translate(_BOLD_MAP)
+
+def _fmt_uptime() -> str:
+    delta = int(time.time() - storage.START_TIME)
+    d, rem = divmod(delta, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if d: parts.append(f"{d}d")
+    if h: parts.append(f"{h}h")
+    parts.append(f"{m}m")
+    parts.append(f"{s}s")
+    return " ".join(parts)
+
+_CARD_RE = re.compile(r"(\d{13,19})\s*[|/\\]\s*(\d{1,2})\s*[|/\\]\s*(\d{2,4})\s*[|/\\]\s*(\d{3,4})")
+
+def extract_card(text: str) -> str | None:
+    if not text:
+        return None
+    m = _CARD_RE.search(text)
+    if not m:
+        return None
+    cc, mm, yy, cvv = m.group(1), m.group(2).zfill(2), m.group(3), m.group(4)
+    return f"{cc}|{mm}|{yy}|{cvv}"
+
+def extract_cards(text: str) -> list[str]:
+    out = []
+    for m in _CARD_RE.finditer(text or ""):
+        cc, mm, yy, cvv = m.group(1), m.group(2).zfill(2), m.group(3), m.group(4)
+        out.append(f"{cc}|{mm}|{yy}|{cvv}")
+    return out
+
+def _luhn_valid(card_str: str) -> bool:
+    parts = card_str.replace("/", "|").split("|")
+    if not parts: return False
+    return gate.luhn_ok(parts[0])
+
+_auth_lock = asyncio.Lock()
+_auth_cache = {"auth": None, "merch": None, "ts": 0.0}
+AUTH_TTL = 600
+
+async def _get_auth() -> tuple[str | None, str | None]:
+    async with _auth_lock:
+        now = time.time()
+        if _auth_cache["auth"] and now - _auth_cache["ts"] < AUTH_TTL:
+            return _auth_cache["auth"], _auth_cache["merch"]
+        sess = requests.Session()
+        sess.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/148.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-GB,en;q=0.9",
+        })
+        auth = merch = None
+        for _ in range(AUTH_RETRY + 1):
+            try:
+                auth, merch = await asyncio.get_event_loop().run_in_executor(
+                    None, gate.extract_auth, sess
+                )
+            except Exception:
+                auth, merch = None, None
+            if auth: break
+        if auth:
+            _auth_cache["auth"] = auth
+            _auth_cache["merch"] = merch
+            _auth_cache["ts"] = time.time()
+        return auth, merch
+
+def _build_ui(card_str: str, r: dict) -> str:
+    status = r["status"]
+    if status == "PASSED": header = "『 𝑷𝑨𝑺𝑺𝑬𝑫 』 ✔️"
+    elif status == "OTP_REQUIRED": header = "『 𝑶𝑻𝑷_𝑹𝑬𝑸𝑼𝑰𝑹𝑬𝑫 』 🔐"
+    elif status in ("NOT_ENROLLED", "FAILED"): header = "『 𝑹𝑬𝑱𝑬𝑪𝑻𝑬𝑫 』 ✖"
+    elif status == "ERROR": header = "『 𝑬𝑹𝑹𝑶𝑹 』 ⚠️"
+    else: header = f"『 {_b(status)} 』 ❓"
+
+    bin_info = r.get("bin_info") or "Unknown"
+    issuer = "Unknown"; country = "Unknown"
+    if bin_info and "·" in bin_info:
+        _, _, right = bin_info.partition("·")
+        bank_cc = right.strip()
+        if "(" in bank_cc and bank_cc.endswith(")"):
+            issuer = bank_cc[: bank_cc.rfind("(")].strip()
+            country = bank_cc[bank_cc.rfind("(") + 1 : -1].strip()
+        else:
+            issuer = bank_cc
+    elif bin_info:
+        issuer = bin_info
+
+    score = r.get("score", 0); rating = r.get("rating", "-")
+    why = r.get("reasons", "") or "-"; elapsed = r.get("time", 0.0)
+
+    if status in ("NOT_ENROLLED", "FAILED"):
+        return (
+            f"{header}\n\n"
+            f"➤ {_b('Card')} : <code>{card_str}</code>\n"
+            f"➤ {_b('Gateway')} : Braintree 3DS\n"
+            f"➤ {_b('Response')} : {r.get('message', '-')}\n"
+            f"{_b('Why')} : {why}\n"
+            f"Fraud Score: {score}/100 ({rating})\n"
+            f"╭━━「 {_b('INFO')} 」\n"
+            f"┃ ◇ {_b('Issuer')} ⌇ {issuer}\n"
+            f"┃ ◇ {_b('Country')} ⌇ {country}\n"
+            f"╰━━━━━━━━\n"
+            f"◉ {_b('Time')} ⌇ ({elapsed:.2f}) {_b('Seconds')}"
+        )
+    return (
+        f"{header}\n\n"
+        f"➤ {_b('Card')} ⌇ <code>{card_str}</code>\n"
+        f"➤ {_b('Gateway')} ⌇ Braintree 3DS\n"
+        f"➤ {_b('Response')} ⌇ {_b(r.get('message', '-'))}\n\n"
+        f"╭━━「 {_b('INFO')} 」\n"
+        f"┃ ◇ {_b('Issuer')} ⌇ {issuer}\n"
+        f"┃ ◇ {_b('Country')} ⌇ {country}\n"
+        f"╰━━━━━━━━\n\n"
+        f"◉ {_b('Time')} ⌇ ({elapsed:.2f}) {_b('Seconds')}"
+    )
+
+async def _guard(msg: Message) -> bool:
+    uid = msg.from_user.id
+    if storage.is_banned(uid) and not storage.is_admin(uid, ADMIN_ID):
+        await msg.reply("🚫 You are banned from using this bot.")
+        return False
+    return True
+
+@dp.message(Command("start"))
+async def cmd_start(msg: Message):
+    text = (
+        f"<b>Welcome to {BRAND_NAME}</b>\n\n"
+        f"<b>GATES</b>\n"
+        f"• Braintree 3DS Authentication\n"
+        f"Command: <code>/vbv</code>\n"
+        f"Usage: <code>/vbv 444...|3..|3..3...</code>\n\n"
+        f"<b>MASS GATES</b>\n"
+        f"• Mass Processing\n"
+        f"Command: <code>/mvbv</code>\n"
+        f"Usage: Upload <code>.txt</code> file or send text containing Cards\n\n"
+        f"<b>TOOLS</b>\n"
+        f"• <code>/gen</code> — Generate Test Data\n"
+        f"• <code>/bin</code> — BIN Information\n\n"
+        f"<b>PROXY MANAGEMENT</b>\n"
+        f"• <code>/proxy</code> — Add / Configure Proxy\n"
+        f"• <code>/proxyfile</code> — Import Proxy TXT File\n"
+        f"• <code>/myproxy</code> — View Saved Proxy List\n"
+        f"• <code>/remove</code> — Remove Selected Proxy\n"
+        f"• <code>/remall</code> — Remove All Saved Proxies\n\n"
+        f"<b>ACCOUNT</b>\n"
+        f"• <code>/myinfo</code> — Your Account Information\n"
+        f"• <code>/stats</code> — Personal Usage Statistics\n\n"
+        f"<b>BOT STATUS</b>\n"
+        f"• <code>/uptime</code> — Bot Uptime\n"
+        f"• <code>/ping</code> — Bot Response Time\n\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Help & Support: {HELP_BOT}\n"
+        f"Powered by: {BRAND_NAME}"
+    )
+    await msg.reply(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+@dp.message(Command("uptime"))
+async def cmd_uptime(msg: Message):
+    await msg.reply(f"⏱ Uptime: <code>{_fmt_uptime()}</code>", parse_mode=ParseMode.HTML)
+
+@dp.message(Command("ping"))
+async def cmd_ping(msg: Message):
+    t0 = time.perf_counter()
+    m = await msg.reply("<b>Pinging...</b>")
+    t1 = time.perf_counter()
+    await m.edit_text(
+        f"<b>[!] 𝗕𝗼𝘁 𝗡𝗮𝗺𝗲: {BRAND_NAME}\n"
+        f"[!] 𝗕𝗼𝘁 𝗦𝘁𝗮𝘁𝘂𝘀: <code>Running...</code>\n"
+        f"[!] 𝗣𝗶𝗻𝗴: <code>{(t1-t0)*1000:.2f} ms</code>\n"
+        f"[!] 𝗗𝗲𝘃: <code>{DEV_NAME}</code></b>",
+        parse_mode=ParseMode.HTML,
+    )
+
+@dp.message(F.text, F.text.regexp(r"^[/.]vbv(\s|$)"))
+async def cmd_vbv(msg: Message):
+    if not await _guard(msg): return
+    uid = msg.from_user.id
+    admin = storage.is_admin(uid, ADMIN_ID)
+    if uid in storage.PROCESSING:
+        await msg.reply("⚠️ Your card is processing right now, please wait.")
+        return
+    source_text = msg.text or ""
+    if msg.reply_to_message and msg.reply_to_message.text:
+        source_text = msg.reply_to_message.text
+    card = extract_card(source_text)
+    if not card:
+        await msg.reply("❌ Card number is invalid. Usage: <code>/vbv 4111...|12|27|123</code>", parse_mode=ParseMode.HTML)
+        return
+    allowed, wait_s = storage.can_single(uid, admin)
+    if not allowed:
+        if wait_s > 0:
+            await msg.reply(f"Do Not Honour : wait {wait_s}s to use another command")
+        else:
+            await msg.reply("❌ Hourly limit reached. Use /stats to see usage.")
+        return
+    storage.PROCESSING.add(uid)
+    storage.clear_cancel(uid)
+    try:
+        proc = await msg.reply("Processing Please wait...\n[1/2] Val***te***...")
+        if not _luhn_valid(card):
+            await proc.edit_text(
+                "『 𝑰𝑵𝑽𝑨𝑳𝑰𝑫 』 ✖\n\n"
+                f"➤ {_b('Card')} ⌇ <code>{card}</code>\n"
+                f"➤ {_b('Response')} ⌇ Card number is invalid",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        storage.mark_single(uid)
+        await proc.edit_text("Processing Please wait...\n[1/2] Val***te***... done\n[2/2] Aut**h***...")
+        auth, merch = await _get_auth()
+        if not auth:
+            await proc.edit_text(
+                "『 𝑺𝑰𝑻𝑬 𝑫𝑬𝑨𝑫 』 ⚠️\n\n"
+                f"➤ {_b('Gateway')} ⌇ Braintree 3DS\n"
+                f"➤ {_b('Note')} ⌇ Site is dead — contact admin to renew fast",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        sess = requests.Session()
+        sess.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/148.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-GB,en;q=0.9",
+        })
+        pdict = px.build_proxies_dict(uid)
+        if pdict:
+            sess.proxies.update(pdict)
+        try:
+            r = await asyncio.get_event_loop().run_in_executor(
+                None, gate.check_card, sess, auth, merch, card
+            )
+        except Exception:
+            await proc.edit_text(
+                "『 𝑬𝑹𝑹𝑶𝑹 』 ⚠️\n\n"
+                f"➤ {_b('Card')} ⌇ <code>{card}</code>\n"
+                f"➤ {_b('Gateway')} ⌇ Braintree 3DS\n"
+                f"➤ {_b('Response')} ⌇ Internal error, try again",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await proc.edit_text(_build_ui(card, r), parse_mode=ParseMode.HTML)
+    finally:
+        storage.PROCESSING.discard(uid)
+
+@dp.message(F.text, F.text.regexp(r"^[/.]mvbv(\s|$)"))
+async def cmd_mvbv(msg: Message):
+    if not await _guard(msg): return
+    uid = msg.from_user.id
+    admin = storage.is_admin(uid, ADMIN_ID)
+    if uid in storage.PROCESSING:
+        await msg.reply("⚠️ You already have an operation running. Use /cancel to stop it.")
+        return
+    cards = []
+    if msg.reply_to_message:
+        if msg.reply_to_message.text:
+            cards = extract_cards(msg.reply_to_message.text)
+        elif msg.reply_to_message.document:
+            doc = msg.reply_to_message.document
+            if (doc.file_name or "").lower().endswith(".txt"):
+                file = await msg.bot.get_file(doc.file_id)
+                buf = await msg.bot.download_file(file.file_path)
+                cards = extract_cards(buf.decode("utf-8", errors="ignore"))
+    if not cards:
+        cards = extract_cards(msg.text or "")
+    if not cards:
+        await msg.reply(
+            "❌ No cards found.\n"
+            "Reply to a <code>.txt</code> file or send text with cards in format <code>cc|mm|yy|cvv</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    if len(cards) > MASS_MAX_CARDS and not admin:
+        await msg.reply(f"⚠️ First {MASS_MAX_CARDS} cards checking. Remaining {len(cards)-MASS_MAX_CARDS} ignored.")
+        cards = cards[:MASS_MAX_CARDS]
+    allowed, rem = storage.can_mass(uid, admin, len(cards))
+    if not allowed:
+        await msg.reply(f"❌ Hourly mass limit reached. Remaining: {rem} cards/hour.")
+        return
+    storage.PROCESSING.add(uid)
+    storage.clear_cancel(uid)
+    try:
+        proc = await msg.reply(f"Processing mass — {len(cards)} cards...")
+        auth, merch = await _get_auth()
+        if not auth:
+            await proc.edit_text("『 𝑺𝑰𝑻𝑬 𝑫𝑬𝑨𝑫 』 ⚠️\nSite is dead — contact admin to renew fast.")
+            return
+        approved = []
+        declined = []
+        pdict = px.build_proxies_dict(uid)
+        for i, card in enumerate(cards, 1):
+            if storage.is_cancelled(uid):
+                await proc.edit_text(f"🚫 Cancelled at card {i}/{len(cards)}.")
+                return
+            if not _luhn_valid(card):
+                declined.append((card, "INVALID_LUHN"))
+                continue
+            sess = requests.Session()
+            sess.headers.update({
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/148.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml",
+                "Accept-Language": "en-GB,en;q=0.9",
+            })
+            if pdict:
+                sess.proxies.update(pdict)
+            try:
+                r = await asyncio.get_event_loop().run_in_executor(
+                    None, gate.check_card, sess, auth, merch, card
+                )
+            except Exception as e:
+                declined.append((card, f"ERROR:{e}"))
+                continue
+            status = r.get("status")
+            if status in ("PASSED", "OTP_REQUIRED"):
+                approved.append((card, r.get("message", status)))
+            else:
+                declined.append((card, r.get("message", status)))
+            await proc.edit_text(
+                f"Processing mass — {i}/{len(cards)} done\n"
+                f"✅ Approved: {len(approved)}  ❌ Declined: {len(declined)}"
+            )
+        storage.mark_mass(uid, len(cards))
+        approved_txt = "\n".join(f"{c}\n{m} | {BRAND_NAME}" for c, m in approved) or "No approved cards"
+        declined_txt = "\n".join(f"{c}\n{m} | {BRAND_NAME}" for c, m in declined) or "No declined cards"
+        await msg.reply_document(
+            BufferedInputFile(approved_txt.encode(), filename="3ds approved.txt"),
+            caption=f"✅ Approved: {len(approved)}",
+        )
+        await msg.reply_document(
+            BufferedInputFile(declined_txt.encode(), filename="3ds Decline.txt"),
+            caption=f"❌ Declined: {len(declined)}",
+        )
+        await proc.delete()
+    finally:
+        storage.PROCESSING.discard(uid)
+        storage.clear_cancel(uid)
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(msg: Message):
+    uid = msg.from_user.id
+    if uid in storage.PROCESSING:
+        storage.set_cancel(uid)
+        await msg.reply("🚫 Cancel requested. Current operation will stop.")
+    else:
+        await msg.reply("No active operation to cancel.")
+
+@dp.message(F.text, F.text.regexp(r"^[/.]gen(\s|$)"))
+async def cmd_gen(msg: Message):
+    if not await _guard(msg): return
+    parts = (msg.text or "").split(maxsplit=2)
+    if len(parts) < 2:
+        await msg.reply(
+            "Usage:\n"
+            "<code>/gen 443476</code>\n"
+            "<code>/gen 443476|01|2029</code>\n"
+            "<code>/gen 443476|01|2029|123</code>\n"
+            "<code>/gen 443476 20</code> (amount)",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    spec = parts[1].split("|")
+    bin_str = spec[0]
+    mm = spec[1] if len(spec) > 1 else None
+    yy = spec[2] if len(spec) > 2 else None
+    cvv = spec[3] if len(spec) > 3 else None
+    amount = 10
+    if len(parts) > 2:
+        try: amount = int(parts[2])
+        except ValueError: pass
+    if len(bin_str) < 6:
+        await msg.reply("❌ BIN must be at least 6 digits.")
+        return
+    if amount > 10000:
+        await msg.reply("❌ Maximum amount is 10000.")
+        return
+    cards = genmod.generate_cards(bin_str, mm, yy, cvv, amount)
+    if not cards:
+        await msg.reply("❌ Generation failed. Check BIN format.")
+        return
+    info = genmod.bin_lookup(bin_str[:6])
+    info_str = "Unknown" if "error" in info else f"{info['scheme']} - {info['type']} - {info['level']}"
+    body = "\n".join(f"<code>{c}</code>" for c in cards)
+    text = (
+        f"⊗ 𝐂𝐂 𝐆𝐞𝐧𝐞𝐫𝐚𝐭𝐞𝐝 𝐒𝐮𝐜𝐜𝐞𝐬𝐬𝐟𝐮𝐥𝐥𝐲 ⊗\n"
+        f"𝗕𝗶𝗻: <code>{bin_str}</code>\n"
+        f"𝗔𝗺𝗼𝘂𝗻𝘁: <code>{amount}</code>\n\n"
+        f"{body}\n\n"
+        f"𝗜𝗻𝗳𝗼: <code>{info_str}</code>\n"
+        f"𝗚𝗲𝗻 𝗕𝘆: <a href='tg://user?id={msg.from_user.id}'>{msg.from_user.first_name}</a>"
+    )
+    await msg.reply(text, parse_mode=ParseMode.HTML)
+
+@dp.message(F.text, F.text.regexp(r"^[/.]bin(\s|$)"))
+async def cmd_bin(msg: Message):
+    if not await _guard(msg): return
+    parts = (msg.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await msg.reply("Usage: <code>/bin 443476</code>", parse_mode=ParseMode.HTML)
+        return
+    bin_num = parts[1].strip()[:8]
+    info = genmod.bin_lookup(bin_num)
+    if "error" in info:
+        await msg.reply(f"❌ BIN lookup failed: {info['error']}")
+        return
+    text = (
+        f"『 𝑩𝑰𝑵 𝑰𝑵𝑭𝑶 』 🔍\n\n"
+        f"➤ {_b('BIN')} ⌇ <code>{bin_num}</code>\n"
+        f"➤ {_b('Scheme')} ⌇ {info['scheme']}\n"
+        f"➤ {_b('Type')} ⌇ {info['type']}\n"
+        f"➤ {_b('Level')} ⌇ {info['level']}\n"
+        f"➤ {_b('Bank')} ⌇ {info['bank']}\n"
+        f"➤ {_b('Country')} ⌇ {info['country']} {info['emoji']}\n"
+        f"➤ {_b('Currency')} ⌇ {info['currency']}\n"
+        f"➤ {_b('Prepaid')} ⌇ {'Yes' if info['prepaid'] else 'No'}"
+    )
+    await msg.reply(text, parse_mode=ParseMode.HTML)
+
+@dp.message(F.text, F.text.regexp(r"^[/.]proxy(\s|$)"))
+async def cmd_proxy(msg: Message):
+    if not await _guard(msg): return
+    uid = msg.from_user.id
+    parts = (msg.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await msg.reply(
+            "Proxy Configuration\n\n"
+            "Please enter your proxy details in one of the following formats:\n\n"
+            "<code>host:port</code>\n\n"
+            "<code>host:port:user:pass</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    raw = parts[1].strip()
+    p = px.parse_proxy(raw)
+    if not p:
+        await msg.reply("❌ Invalid format. Use <code>host:port</code> or <code>host:port:user:pass</code>", parse_mode=ParseMode.HTML)
+        return
+    status_msg = await msg.reply(f"Testing Proxy... Please wait!\n\nProxy: <code>{px.mask_proxy(p)}</code>", parse_mode=ParseMode.HTML)
+    for f in ("□■■", "■■□", "■■■"):
+        try:
+            await status_msg.edit_text(f"Testing Proxy... Please wait!\n\n{f}\n\nProxy: <code>{px.mask_proxy(p)}</code>", parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await asyncio.sleep(0.4)
+    res = await px.test_proxy(p)
+    if res["ok"]:
+        px.add_proxy(uid, p)
+        await status_msg.edit_text(
+            "━━━━━━━━━━━━━━━━━━\n"
+            "✅ PROXY CHECK PASSED!\n\n"
+            "The proxy authorization was successful and the proxy has been saved to your configuration.\n\n"
+            f"IP: <code>{res['ip']}</code>\n"
+            f"Ping: <code>{res['ping']:.0f} ms</code>\n"
+            f"Country: <code>{res['country']}</code>\n"
+            f"Proxy: <code>{px.mask_proxy(p)}</code>\n\n"
+            "━━━━━━━━━━━━━━━━━━",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await status_msg.edit_text(
+            "━━━━━━━━━━━━━━━━━━\n"
+            "❌ PROXY CHECK FAILED!\n\n"
+            "The proxy authorization failed and it cannot be saved to your configuration because of the following error:\n\n"
+            f"—> {res['error']}\n\n"
+            "━━━━━━━━━━━━━━━━━━",
+            parse_mode=ParseMode.HTML,
+        )
+
+@dp.message(F.text, F.text.regexp(r"^[/.]proxyfile(\s|$)"))
+async def cmd_proxyfile(msg: Message):
+    if not await _guard(msg): return
+    uid = msg.from_user.id
+    doc = None
+    if msg.reply_to_message and msg.reply_to_message.document:
+        doc = msg.reply_to_message.document
+    if not doc or not (doc.file_name or "").lower().endswith(".txt"):
+        await msg.reply("Reply to a <code>.txt</code> file with proxies (one per line).", parse_mode=ParseMode.HTML)
+        return
+    file = await msg.bot.get_file(doc.file_id)
+    buf = await msg.bot.download_file(file.file_path)
+    lines = [l.strip() for l in buf.decode("utf-8", errors="ignore").splitlines() if l.strip()]
+    if not lines:
+        await msg.reply("❌ File is empty.")
+        return
+    proc = await msg.reply(f"Testing {len(lines)} proxies...")
+    added = 0; failed = 0
+    for i, line in enumerate(lines, 1):
+        p = px.parse_proxy(line)
+        if not p:
+            failed += 1
+            continue
+        res = await px.test_proxy(p)
+        if res["ok"]:
+            px.add_proxy(uid, p)
+            added += 1
+        else:
+            failed += 1
+        await proc.edit_text(f"Testing proxies... {i}/{len(lines)}\n✅ {added}  ❌ {failed}")
+    await proc.edit_text(f"✅ Done. Added: {added}, Failed: {failed}")
+
+@dp.message(Command("myproxy"))
+async def cmd_myproxy(msg: Message):
+    if not await _guard(msg): return
+    uid = msg.from_user.id
+    lst = px.get_proxies(uid)
+    if not lst:
+        await msg.reply("❌ No proxies saved. Use /proxy to add one.")
+        return
+    content = "\n".join(p["raw"] for p in lst)
+    await msg.reply_document(
+        BufferedInputFile(content.encode(), filename=f"myproxies_{uid}.txt"),
+        caption=f"📦 Your proxies: {len(lst)}",
+    )
+
+@dp.message(F.text, F.text.regexp(r"^[/.]remove(\s|$)"))
+async def cmd_remove(msg: Message):
+    if not await _guard(msg): return
+    uid = msg.from_user.id
+    parts = (msg.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await msg.reply("Usage: <code>/remove host:port</code>", parse_mode=ParseMode.HTML)
+        return
+    raw = parts[1].strip()
+    if px.remove_proxy(uid, raw):
+        await msg.reply("✅ Proxy Removed Successfully!\n\nYour saved proxy has been removed from your configuration.")
+    else:
+        await msg.reply("❌ Proxy not found in your configuration.")
+
+@dp.message(Command("remall"))
+async def cmd_remall(msg: Message):
+    if not await _guard(msg): return
+    uid = msg.from_user.id
+    n = px.remove_all(uid)
+    await msg.reply(f"✅ Removed all saved proxies. ({n} removed)")
+
+@dp.message(Command("myinfo"))
+async def cmd_myinfo(msg: Message):
+    if not await _guard(msg): return
+    u = msg.from_user; uid = u.id
+    admin = storage.is_admin(uid, ADMIN_ID)
+    s = storage.STATS[uid]
+    text = (
+        f"『 𝑼𝑺𝑬𝑹 𝑰𝑵𝑭𝑶 』 👤\n\n"
+        f"➤ {_b('Name')} ⌇ {u.first_name or '-'}\n"
+        f"➤ {_b('ID')} ⌇ <code>{uid}</code>\n"
+        f"➤ {_b('Username')} ⌇ @{u.username or '-'}\n"
+        f"➤ {_b('Role')} ⌇ {'Admin' if admin else 'User'}\n"
+        f"➤ {_b('Banned')} ⌇ {'Yes' if storage.is_banned(uid) else 'No'}\n"
+        f"➤ {_b('Proxies')} ⌇ {len(px.get_proxies(uid))}\n"
+        f"➤ {_b('Checked')} ⌇ {s['checked']}"
+    )
+    await msg.reply(text, parse_mode=ParseMode.HTML)
+
+@dp.message(Command("stats"))
+async def cmd_stats(msg: Message):
+    if not await _guard(msg): return
+    uid = msg.from_user.id
+    s = storage.STATS[uid]
+    now = time.time()
+    single_h = sum(1 for t in s["single"] if now - t < 3600)
+    mass_h = sum(1 for t in s["mass"] if now - t < 3600)
+    admin = storage.is_admin(uid, ADMIN_ID)
+    text = (
+        f"『 𝑺𝑻𝑨𝑻𝑺 』 📊\n\n"
+        f"➤ {_b('Single / hour')} ⌇ {single_h}/{SINGLE_HOURLY_LIMIT + storage.EXTRA_LIMIT[uid]}\n"
+        f"➤ {_b('Mass / hour')} ⌇ {mass_h}/{MASS_HOURLY_LIMIT + storage.EXTRA_LIMIT[uid]}\n"
+        f"➤ {_b('Total checked')} ⌇ {s['checked']}\n"
+        f"➤ {_b('Extra limit')} ⌇ {storage.EXTRA_LIMIT[uid]}\n"
+        f"➤ {_b('Admin')} ⌇ {'Yes (no limit)' if admin else 'No'}"
+    )
+    await msg.reply(text, parse_mode=ParseMode.HTML)
+
+@dp.message(F.text, F.text.regexp(r"^[/.]ban(\s|$)"))
+async def cmd_ban(msg: Message):
+    if not storage.is_admin(msg.from_user.id, ADMIN_ID):
+        await msg.reply("❌ Unauthorized."); return
+    parts = (msg.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await msg.reply("Usage: <code>/ban userid</code>", parse_mode=ParseMode.HTML); return
+    storage.ban_user(int(parts[1]))
+    await msg.reply(f"✅ User <code>{parts[1]}</code> banned.", parse_mode=ParseMode.HTML)
+
+@dp.message(F.text, F.text.regexp(r"^[/.]unban(\s|$)"))
+async def cmd_unban(msg: Message):
+    if not storage.is_admin(msg.from_user.id, ADMIN_ID):
+        await msg.reply("❌ Unauthorized."); return
+    parts = (msg.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await msg.reply("Usage: <code>/unban userid</code>", parse_mode=ParseMode.HTML); return
+    storage.unban_user(int(parts[1]))
+    await msg.reply(f"✅ User <code>{parts[1]}</code> unbanned.", parse_mode=ParseMode.HTML)
+
+@dp.message(F.text, F.text.regexp(r"^[/.]reset(\s|$)"))
+async def cmd_reset(msg: Message):
+    if not storage.is_admin(msg.from_user.id, ADMIN_ID):
+        await msg.reply("❌ Unauthorized."); return
+    parts = (msg.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await msg.reply("Usage: <code>/reset userid</code>", parse_mode=ParseMode.HTML); return
+    storage.reset_user(int(parts[1]))
+    await msg.reply(f"✅ User <code>{parts[1]}</code> limits reset.", parse_mode=ParseMode.HTML)
+
+@dp.message(F.text, F.text.regexp(r"^[/.]increase(\s|$)"))
+async def cmd_increase(msg: Message):
+    if not storage.is_admin(msg.from_user.id, ADMIN_ID):
+        await msg.reply("❌ Unauthorized."); return
+    parts = (msg.text or "").split()
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].lstrip("-").isdigit():
+        await msg.reply("Usage: <code>/increase userid number</code>", parse_mode=ParseMode.HTML); return
+    storage.increase_limit(int(parts[1]), int(parts[2]))
+    await msg.reply(f"✅ User <code>{parts[1]}</code> limit increased by {parts[2]}.", parse_mode=ParseMode.HTML)
+
+@dp.message(Command("adminlist"))
+async def cmd_adminlist(msg: Message):
+    if not storage.is_admin(msg.from_user.id, ADMIN_ID):
+        await msg.reply("❌ Unauthorized."); return
+    banned = [u for u, d in storage.BANS.items() if d.get("banned")]
+    await msg.reply(
+        f"『 𝑨𝑫𝑴𝑰𝑵 𝑳𝑰𝑺𝑻 』\n\n"
+        f"➤ Admin ID: <code>{ADMIN_ID}</code>\n"
+        f"➤ Banned users: <code>{len(banned)}</code>",
+        parse_mode=ParseMode.HTML,
+    )
+
+@dp.message(Command("broadcast"))
+async def cmd_broadcast(msg: Message):
+    if not storage.is_admin(msg.from_user.id, ADMIN_ID):
+        await msg.reply("❌ Unauthorized."); return
+    parts = (msg.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await msg.reply("Usage: <code>/broadcast message</code>", parse_mode=ParseMode.HTML); return
+    text = parts[1]
+    sent = failed = 0
+    for uid in list(storage.STATS.keys()):
+        try:
+            await msg.bot.send_message(uid, text)
+            sent += 1
+        except Exception:
+            failed += 1
+    await msg.reply(f"✅ Broadcast done. Sent: {sent}, Failed: {failed}")
+
+@dp.message(Command("proxyall"))
+async def cmd_proxyall(msg: Message):
+    if not storage.is_admin(msg.from_user.id, ADMIN_ID):
+        await msg.reply("❌ Unauthorized."); return
+    lines = []
+    for uid, lst in storage.PROXIES.items():
+        if not lst: continue
+        lines.append(f"# User {uid}")
+        for p in lst:
+            lines.append(p["raw"])
+    if not lines:
+        await msg.reply("No proxies saved by any user."); return
+    content = "\n".join(lines)
+    await msg.reply_document(
+        BufferedInputFile(content.encode(), filename="all_proxies.txt"),
+        caption=f"📦 Total proxies: {sum(len(v) for v in storage.PROXIES.values())}",
+    )
+
+@dp.message(F.document)
+async def on_document(msg: Message):
+    if not await _guard(msg): return
+    name = (msg.document.file_name or "").lower()
+    if name.endswith(".txt"):
+        await msg.reply("📎 Reply this file with <code>/mvbv</code> to mass check, or <code>/proxyfile</code> to import proxies.", parse_mode=ParseMode.HTML)
+    else:
+        await msg.reply("❌ Unsupported file. Send cards as text or reply a .txt with /mvbv.")
+
+async def main():
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
